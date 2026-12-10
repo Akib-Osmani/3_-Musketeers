@@ -207,7 +207,7 @@ async def test_compiler():  # validator, fallback/hedge and cache, with a fake G
     wrong = {"when": {"fact": "f.failed_logins_40m", "op": "gte", "value": 3},
              "then": {"decision": "HOLD", "reason": "NONE", "freeze": False}, "stop": False}
     hard, soft = compiler._problems(wrong, "failed 2 times in 40 minutes")
-    assert not hard and len(soft) == 3, soft  # not a keyword, 3 is not in the text, 2 is never used
+    assert not hard and len(soft) == 2, soft  # not a keyword, 3 is not in the text
     assert compiler._problems({"when": {"fact": "x", "op": "gte", "value": "5"}}, "5")[0]
 
     calls = []
@@ -229,6 +229,22 @@ async def test_compiler():  # validator, fallback/hedge and cache, with a fake G
     assert (await compiler.compile_rules(night0[:1]))[night0[0]] == KNOWN[night0[0]] and not calls  # cached
 
 
+async def test_slow_compile():  # rules still compiling: steps 1-3 need none; a drop is answered the same twice
+    async def slow(texts):
+        await asyncio.sleep(5)
+        return {}
+    keep, main.compile_texts, budget, main.ANSWER_BUDGET = main.compile_texts, slow, main.ANSWER_BUDGET, 0.3
+    try:
+        assert (await send(start("SLOW", ["hold big"])))[0] == 200
+        st, body = await send(transfer("SLOW", 2, 1, 500000))
+        assert st == 200 and body["reason_codes"] == ["INSUFFICIENT_FUNDS"], body
+        late = transfer("SLOW", 3, 2, 100)
+        assert await send(late) == (503, {"error": "TIMEOUT"})
+        assert await send(late) == (503, {"error": "TIMEOUT"})  # duplicate: same answer, not STALE_SEQ
+    finally:
+        main.compile_texts, main.ANSWER_BUDGET = keep, budget
+
+
 async def run():
     test_evaluator()
     test_features()
@@ -237,6 +253,7 @@ async def run():
     await test_night0()
     await test_ordering()
     await test_bank()
+    await test_slow_compile()
     print("all engine checks passed")
 
 

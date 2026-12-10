@@ -250,6 +250,7 @@ class NightSession:
                     except Exception:  # never let one bad event stall the whole night
                         log.exception("seq %d failed", self.next)
                         if not p.fut.done():
+                            self.done[self.next] = (p.fp, 500, {"error": "INTERNAL"})
                             p.fut.set_result((500, {"error": "INTERNAL"}))
                 elif self.next < give_up_below:
                     log.info("gave up seq %d", self.next)
@@ -262,13 +263,15 @@ class NightSession:
         rs = None
         if ev["type"] == "RULES_UPDATE":
             self.rules = p.rules
-        elif ev["type"] in engine.MONEY_OUT:
-            try:
+        elif ev["type"] in engine.MONEY_OUT and not (ev["account_id"] in self.bank.frozen
+                                                     or self.bank.avail[ev["account_id"]] < ev["amount"]):
+            try:  # only events that reach the rule engine (step 4) wait for the rules
                 rs = await asyncio.wait_for(asyncio.shield(self.rules),
                                             max(0.01, ANSWER_BUDGET - (time.monotonic() - p.arrived)))
             except asyncio.TimeoutError:  # the grader has stopped waiting: the event is lost, no effect
                 log.warning("seq %d: rules not compiled in time, dropped", ev["seq"])
-                p.fut.set_result((503, {"error": "TIMEOUT"}))
+                self.done[ev["seq"]] = (p.fp, 503, {"error": "TIMEOUT"})
+                p.fut.set_result(self.done[ev["seq"]][1:])
                 return
         body = engine.apply(self.bank, ev, rs)
         self.done[ev["seq"]] = (p.fp, 200, body)

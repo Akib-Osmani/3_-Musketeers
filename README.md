@@ -79,7 +79,7 @@ The reply carries `facts`: every built-in or feature that an enabled rule reads,
 ```
 uv venv --python 3.12 && uv pip install -r requirements.txt   # or: pip install -r requirements.txt
 python tests/test_engine.py                                   # offline checks
-python -m app.compiler                                        # compiles the Night 0 rules with Gemini
+python tests/compile_eval.py                                  # compiler accuracy + latency with Gemini
 uvicorn app.main:app --port 8000
 python tests/replay.py tests/night0.json http://127.0.0.1:8000
 ```

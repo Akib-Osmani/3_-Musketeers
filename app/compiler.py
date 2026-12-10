@@ -1,9 +1,10 @@
 """Rule compiler: the desk's English rule texts -> exact rules of the Night Watch rule language.
 
-One Gemini call per batch of not-yet-seen texts (free-tier quota), a deterministic validator with one
-retry, and a cache keyed by the exact text that also merges compiles already in flight.
+Not-yet-seen texts go to Gemini in small chunks, in parallel, with model fallback and hedging; a
+deterministic validator sends a doubtful rule back once; a cache keyed by the exact text also merges
+compiles already in flight.
 
-    python -m app.compiler      # self-check on the Night 0 texts (needs GEMINI_API_KEY or .env)
+    python tests/compile_eval.py   # accuracy and latency on desk-style texts (needs GEMINI_API_KEY)
 """
 import asyncio
 import json
@@ -14,6 +15,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from .engine import KEYWORDS
 
@@ -37,9 +39,10 @@ def _env(name, default=None):
 MODELS = [m.strip() for m in _env("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",") if m.strip()]
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 ATTEMPT_TIMEOUT = 15.0  # s per HTTP call (a hang guard; slow calls are hedged long before this)
-HEDGE_AFTER = float(_env("GEMINI_HEDGE_AFTER", "4"))  # s without an answer -> also ask the next model
+HEDGE_AFTER = float(_env("GEMINI_HEDGE_AFTER", "5"))  # s without an answer -> also ask the next model
 CHUNK = int(_env("GEMINI_CHUNK", "3"))  # texts per call; chunks run in parallel
 THINKING_BUDGET = int(_env("GEMINI_THINKING_BUDGET", "512"))
+_POOL = ThreadPoolExecutor(32)  # own pool: slow or hung calls must not block hedges and other nights
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
@@ -243,10 +246,11 @@ def _problems(rule, text):
         hard.append("then needs a valid decision and reason")
     if not isinstance(rule.get("stop"), bool):
         hard.append("stop must be true or false")
-    if not hard:  # every number the desk said should be used somewhere (a value or a window)
+    if not hard:  # log only: a feature's own threshold (100 Taka, 10000) is said but never written
         dumped = json.dumps(rule["when"], ensure_ascii=False)
-        soft += [f"the text says {n} but the rule never uses it" for n in dict.fromkeys(re.findall(r"\d+", text))
-                 if n not in dumped]
+        unused = [n for n in dict.fromkeys(re.findall(r"\d+", text)) if n not in dumped]
+        if unused:
+            log.info("numbers said but not used %s: %s", unused, text[:80])
     return hard, soft
 
 
@@ -275,7 +279,7 @@ async def _call(model, prompt):
             "contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen}
     t0 = time.monotonic()
     try:
-        data = await asyncio.to_thread(_post, model, body)
+        data = await asyncio.get_running_loop().run_in_executor(_POOL, _post, model, body)
         parts = data["candidates"][0]["content"]["parts"]
         out = json.loads("".join(p.get("text", "") for p in parts if not p.get("thought")))
     except urllib.error.HTTPError as e:
@@ -322,10 +326,13 @@ async def _compile_batch(texts):
         out = await _ask("Compile each of these rule texts. Answer with {\"rules\": [...]}, one entry per text, "
                          "same i.\n" + json.dumps(items, ensure_ascii=False))
         rules = out.get("rules") if isinstance(out, dict) else out
-        got = {r.get("i"): r for r in rules or [] if isinstance(r, dict)}
+        rules = [r for r in rules or [] if isinstance(r, dict)] if isinstance(rules, list) else []
+        got = {str(r.get("i")): r for r in rules}
+        if len(rules) == len(todo) and not all(str(i) in got for i in range(len(todo))):
+            got = {str(i): r for i, r in enumerate(rules)}  # no usable i: go by position
         retry = []
         for i, t in enumerate(todo):
-            rule = got.get(i)
+            rule = got.get(str(i))
             hard, soft = _problems(rule, t)
             if not hard and (not soft or attempt == 1):  # after the retry, a well-formed rule is our best try
                 result[t] = _clean(rule)
@@ -361,36 +368,3 @@ async def compile_rules(texts):
 
     await asyncio.gather(*(run(todo[i:i + CHUNK]) for i in range(0, len(todo), CHUNK)))
     return {t: await asyncio.shield(_cache[t]) if t in _cache else None for t in texts}
-
-
-def _canon(c):  # child order inside all/any does not change a rule's meaning
-    if isinstance(c, dict):
-        if set(c) in ({"all"}, {"any"}):
-            k = next(iter(c))
-            return {k: sorted((_canon(x) for x in c[k]), key=json.dumps)}
-        return {k: _canon(v) for k, v in c.items()}
-    return c
-
-
-async def _self_check():
-    import sys
-    sys.path.insert(0, str(ROOT / "tests"))
-    from test_engine import ATO02, ATO03, KNOWN  # the §1.7 compiled forms of the Night 0 texts
-
-    night0 = {t: r for t, r in KNOWN.items() if r in (ATO02, ATO03)}
-    t0 = time.monotonic()
-    got = await compile_rules(list(night0))
-    print(f"compiled {len(night0)} texts in {time.monotonic() - t0:.2f}s with models {MODELS}")
-    ok = True
-    for text, want in night0.items():
-        same = got[text] is not None and json.dumps(_canon(got[text]), sort_keys=True) == json.dumps(_canon(want), sort_keys=True)
-        ok &= same
-        print("ok  " if same else "FAIL", text[:70], "" if same else f"\n  got  {json.dumps(got[text])}\n  want {json.dumps(want)}")
-    return ok
-
-
-if __name__ == "__main__":
-    import sys
-
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    sys.exit(0 if asyncio.run(_self_check()) else 1)
