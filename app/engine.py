@@ -300,11 +300,11 @@ def money_out(night, ev, t, rs):
                 break
     facts = {n: val(n) for n in rs["facts"]}
     ids = [m["id"] for m in matched]
-    if matched:  # most severe matched outcome wins; reasons in evaluation order
+    if matched:  # most severe matched decision wins; only the rules with that decision give reasons
         decision = max((m["c"]["then"]["decision"] for m in matched), key=SEVERITY.__getitem__)
         reasons = []
         for m in matched:
-            if m["c"]["then"]["reason"] not in reasons:
+            if m["c"]["then"]["decision"] == decision and m["c"]["then"]["reason"] not in reasons:
                 reasons.append(m["c"]["then"]["reason"])
         if len(reasons) > 1 and "NONE" in reasons:
             reasons.remove("NONE")

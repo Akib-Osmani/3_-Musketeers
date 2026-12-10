@@ -67,7 +67,8 @@ The reply carries `facts`: every built-in or feature that an enabled rule reads,
 
 ### Interpretations where the spec leaves a gap
 - Several matching rules: the most severe decision wins (DECLINE > HOLD > APPROVE); `reason_codes` lists the
-  matched reasons in evaluation order without duplicates, `NONE` only when there is nothing else.
+  reasons of the matched rules with that winning decision only (organizers' clarification, 10 Dec), in evaluation
+  order without duplicates, `NONE` only when there is nothing else.
 - Several seqs missing: after one gap timeout all of them are given up together.
 - A duplicate is the same event without `received_at`; it gets the stored reply even after a rules update.
 - `received_at` earlier than `ts`: `INVALID_FIELD`.

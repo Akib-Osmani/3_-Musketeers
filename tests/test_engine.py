@@ -28,6 +28,9 @@ for d in NIGHT0["deliveries"]:
     for r in (rs or {}).get("rules", []):
         KNOWN[r["text"]] = ATO03 if r["id"] == "R-ATO-03" else ATO02
 # synthetic rules for the bank tests
+KNOWN["decline big"] = {"when": {"fact": "event.amount", "op": "gte", "value": 10000},
+                        "then": {"decision": "DECLINE", "reason": "SOCIAL_ENGINEERING_SCAM", "freeze": False},
+                        "stop": False}
 KNOWN["hold big"] = {"when": {"fact": "event.amount", "op": "gte", "value": 10000},
                      "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
 KNOWN["freeze huge"] = {"when": {"fact": "event.amount", "op": "gte", "value": 50000},
@@ -164,6 +167,14 @@ async def test_bank():
     assert (b["decision"], b["balance_after"]) == ("APPROVE", 65005), b
 
 
+async def test_reasons():  # organizers' clarification: reasons come only from rules with the winning decision
+    await send(start("RC", ["hold big", "decline big"]))
+    s, b = await send(transfer("RC", 2, 1, 20000))
+    assert (b["decision"], b["reason_codes"], b["matched_rules"]) == (
+        "DECLINE", ["SOCIAL_ENGINEERING_SCAM"], ["R-0", "R-1"]), b
+    assert b["balance_after"] == 100000, b
+
+
 def test_evaluator():
     facts = {"n": 5, "s": "Invest BONUS now", "b": True, "z": None}
 
@@ -283,6 +294,7 @@ async def run():
     await test_night0()
     await test_ordering()
     await test_bank()
+    await test_reasons()
     await test_slow_compile()
     await test_keep_awake()
     print("all engine checks passed")
