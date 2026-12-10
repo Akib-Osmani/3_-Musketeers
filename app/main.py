@@ -4,10 +4,13 @@ Each request is validated (400s), then placed in its night's seq order. A night 
 one event at a time, in seq order, under its own lock; separate nights never wait on each other.
 """
 import asyncio
+import contextlib
 import json
 import logging
+import os
 import re
 import time
+import urllib.request
 from datetime import datetime
 
 from starlette.applications import Starlette
@@ -314,4 +317,26 @@ async def decide(request):
     return JSONResponse(body, status_code=status)
 
 
-app = Starlette(routes=[Route("/health", health), Route("/decide", decide, methods=["POST"])])
+KEEP_AWAKE_EVERY = 300  # s; Render's free plan sleeps after 15 min without inbound traffic
+
+
+async def keep_awake():
+    """Call our own public URL now and then: it comes back in through Render's edge, so it counts as
+    inbound traffic and the free instance never goes to sleep. Render sets RENDER_EXTERNAL_URL."""
+    url = os.environ.get("RENDER_EXTERNAL_URL")
+    while url:
+        await asyncio.sleep(KEEP_AWAKE_EVERY)
+        try:
+            await asyncio.to_thread(lambda: urllib.request.urlopen(url.rstrip("/") + "/health", timeout=30).close())
+        except Exception as e:
+            log.warning("keep-awake ping failed: %s", e)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(keep_awake())
+    yield
+    task.cancel()
+
+
+app = Starlette(routes=[Route("/health", health), Route("/decide", decide, methods=["POST"])], lifespan=lifespan)

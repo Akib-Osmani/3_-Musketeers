@@ -245,6 +245,36 @@ async def test_slow_compile():  # rules still compiling: steps 1-3 need none; a 
         main.compile_texts, main.ANSWER_BUDGET = keep, budget
 
 
+async def test_keep_awake():  # the self-ping reaches <RENDER_EXTERNAL_URL>/health
+    import http.server
+    import os
+    import threading
+    hits = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    os.environ["RENDER_EXTERNAL_URL"] = f"http://127.0.0.1:{srv.server_port}/"
+    every, main.KEEP_AWAKE_EVERY = main.KEEP_AWAKE_EVERY, 0.05
+    try:
+        task = asyncio.create_task(main.keep_awake())
+        await asyncio.sleep(0.5)
+        task.cancel()
+    finally:
+        main.KEEP_AWAKE_EVERY = every
+        del os.environ["RENDER_EXTERNAL_URL"]
+        srv.shutdown()
+    assert hits and set(hits) == {"/health"}, hits
+
+
 async def run():
     test_evaluator()
     test_features()
@@ -254,6 +284,7 @@ async def run():
     await test_ordering()
     await test_bank()
     await test_slow_compile()
+    await test_keep_awake()
     print("all engine checks passed")
 
 
