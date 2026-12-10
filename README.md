@@ -9,6 +9,8 @@ exact rule trees with Gemini and then runs them deterministically.
 - `GET /health` → `{"status":"ok"}`
 - `POST /decide` → one decision per event
 
+Live: **https://night-watch-musketeers.onrender.com** (Render, Singapore, free plan; deployed from `main`).
+
 ## Architecture
 ```
 POST /decide ─► parse + validate ──400──► {"error": CODE}        (no state change, takes no turn)
@@ -88,7 +90,7 @@ Environment: `GEMINI_API_KEY` (required; locally it can sit in a gitignored `.en
 
 Render: Web Service, Python, build `pip install -r requirements.txt`, start
 `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health check `/health`, env var `GEMINI_API_KEY`.
-An UptimeRobot monitor on `/health` every 5 min keeps the free instance awake.
+The free instance never sleeps: the app calls its own public `/health` every 5 min (`RENDER_EXTERNAL_URL`, set by Render), which counts as inbound traffic.
 
 ## AI assistants used
 - **Claude Code (Claude Opus 5.5)**: design, coding and tests, together with the team.
