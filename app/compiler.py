@@ -29,18 +29,22 @@ def _env(name, default=None):
         return os.environ[name]
     env = ROOT / ".env"  # local runs; on Render the variables are set in the dashboard
     if env.exists():
-        for line in env.read_text(encoding="utf-8").splitlines():
+        raw = env.read_bytes()  # Notepad / PowerShell may write a BOM or UTF-16
+        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig", "replace")
+        for line in text.splitlines():
             k, _, v = line.partition("=")
             if k.strip() == name and v.strip():
                 return v.strip().strip('"')
     return default
 
 
-MODELS = [m.strip() for m in _env("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",") if m.strip()]
+# fallback chain, checked against this key's model list on 10 Dec 2026 (2.5 models are closed to new users)
+MODELS = [m.strip() for m in _env("GEMINI_MODELS", "gemini-3.5-flash,gemini-3-flash-preview,gemini-3.5-flash-lite,"
+                                  "gemini-flash-lite-latest,gemini-3.7-flash,gemini-3.8-flash").split(",") if m.strip()]
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 ATTEMPT_TIMEOUT = 15.0  # s per HTTP call (a hang guard; slow calls are hedged long before this)
-HEDGE_AFTER = float(_env("GEMINI_HEDGE_AFTER", "5"))  # s without an answer -> also ask the next model
-CHUNK = int(_env("GEMINI_CHUNK", "3"))  # texts per call; chunks run in parallel
+HEDGE_AFTER = float(_env("GEMINI_HEDGE_AFTER", "4"))  # s without an answer -> also ask the next model
+CHUNK = int(_env("GEMINI_CHUNK", "4"))  # texts per call; chunks run in parallel
 THINKING_BUDGET = int(_env("GEMINI_THINKING_BUDGET", "512"))
 _POOL = ThreadPoolExecutor(32)  # own pool: slow or hung calls must not block hedges and other nights
 
@@ -254,6 +258,44 @@ def _problems(rule, text):
     return hard, soft
 
 
+# Rule Language §1.7: the outcome is always said, once, with these words. Where the words are
+# unambiguous they decide, whatever the model wrote.
+OUTCOME = [
+    ("decision", {"APPROVE": r"\bapprov(e|ed|ing)\b", "HOLD": r"\bhold (it|the|this)\b|\bheld\b",
+                  "DECLINE": r"\bdeclin(e|ed|ing)\b"}),
+    ("reason", {"ACCOUNT_TAKEOVER": r"\baccount takeover\b", "MULE_ACTIVITY": r"\bmule activity\b",
+                "SOCIAL_ENGINEERING_SCAM": r"\bsocial engineering scam\b", "CARD_TESTING": r"\bcard testing\b",
+                "DORMANT_REACTIVATION": r"\bdormant reactivation\b", "NONE": r"\bno fraud reason\b"}),
+    ("stop", {True: r"\b(any further|any more|any other) rules\b", False: r"\bkeep checking\b|\bchecking the rest\b"}),
+]
+
+
+def _said(text):
+    plain = re.sub(r'"[^"]*"', '""', text).lower()  # quoted values are data, not outcome words
+    out = {}
+    for part, words in OUTCOME:
+        hits = [v for v, rx in words.items() if re.search(rx, plain)]
+        if len(hits) == 1:
+            out[part] = hits[0]
+    out["freeze"] = re.search(r"\bfreeze\b", plain) is not None  # "Otherwise nothing is said."
+    return out
+
+
+def _outcome_from_words(rule, text):
+    """Overwrite then/stop with what the outcome words say; log where the model disagreed."""
+    if not isinstance(rule, dict):
+        return rule
+    said, then = _said(text), dict(rule.get("then") if isinstance(rule.get("then"), dict) else {})
+    fixed = {**then, **{k: said[k] for k in ("decision", "reason") if k in said}, "freeze": said["freeze"]}
+    stop = said.get("stop", rule.get("stop"))
+    changed = {k: (then.get(k), fixed[k]) for k in fixed if then.get(k) != fixed[k]}
+    if stop != rule.get("stop"):
+        changed["stop"] = (rule.get("stop"), stop)
+    if changed:
+        log.info("outcome words override %s: %s", changed, text[:80])
+    return {**rule, "then": fixed, "stop": stop}
+
+
 def _clean(rule):
     then = rule["then"]
     return {"when": rule["when"],
@@ -283,7 +325,10 @@ async def _call(model, prompt):
         parts = data["candidates"][0]["content"]["parts"]
         out = json.loads("".join(p.get("text", "") for p in parts if not p.get("thought")))
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"{model}: HTTP {e.code} {e.read()[:200]!r}") from None
+        body = e.read().decode("utf-8", "replace")
+        quota = re.findall(r'"quotaId": "([^"]+)"[^}]*?"quotaValue": "(\d+)"', body)
+        msg = re.search(r'"message": "([^"]{0,160})', body)
+        raise RuntimeError(f"{model}: HTTP {e.code} {quota or (msg.group(1) if msg else body[:160])}") from None
     except Exception as e:  # timeout, bad JSON, empty candidate
         raise RuntimeError(f"{model}: {type(e).__name__} {e}") from None
     log.info("gemini %s answered in %.2fs", model, time.monotonic() - t0)
@@ -332,7 +377,7 @@ async def _compile_batch(texts):
             got = {str(i): r for i, r in enumerate(rules)}  # no usable i: go by position
         retry = []
         for i, t in enumerate(todo):
-            rule = got.get(str(i))
+            rule = _outcome_from_words(got.get(str(i)), t)
             hard, soft = _problems(rule, t)
             if not hard and (not soft or attempt == 1):  # after the retry, a well-formed rule is our best try
                 result[t] = _clean(rule)
