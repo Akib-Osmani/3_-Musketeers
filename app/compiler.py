@@ -43,7 +43,7 @@ MODELS = [m.strip() for m in _env("GEMINI_MODELS", "gemini-3.5-flash,gemini-3-fl
                                   "gemini-flash-lite-latest,gemini-3.7-flash,gemini-3.8-flash").split(",") if m.strip()]
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 ATTEMPT_TIMEOUT = 15.0  # s per HTTP call (a hang guard; slow calls are hedged long before this)
-HEDGE_AFTER = float(_env("GEMINI_HEDGE_AFTER", "4"))  # s without an answer -> also ask the next model
+HEDGE_AFTER = float(_env("GEMINI_HEDGE_AFTER", "3"))  # s without an answer -> also ask the next model
 CHUNK = int(_env("GEMINI_CHUNK", "4"))  # texts per call; chunks run in parallel
 THINKING_BUDGET = int(_env("GEMINI_THINKING_BUDGET", "512"))
 _POOL = ThreadPoolExecutor(32)  # own pool: slow or hung calls must not block hedges and other nights
@@ -335,15 +335,21 @@ async def _call(model, prompt):
     return out
 
 
+def _quiet(task):  # a call that lost the race may still fail later; that error is expected, not news
+    task.cancelled() or task.exception()
+
+
 async def _ask(prompt):
     """Ask the first model; on an error move to the next one, and when an answer is slow also ask the
-    next one (hedge). The first good answer wins. Returns the parsed JSON."""
-    models, running, errors = iter(MODELS), set(), []
+    next one (hedge). The first good answer wins, and its model is asked first from then on."""
+    models, running, errors = iter(list(MODELS)), {}, []
 
     def launch():
         m = next(models, None)
         if m:
-            running.add(asyncio.ensure_future(_call(m, prompt)))
+            t = asyncio.ensure_future(_call(m, prompt))
+            t.add_done_callback(_quiet)
+            running[t] = m
         return m
 
     launch()
@@ -353,8 +359,12 @@ async def _ask(prompt):
             launch()  # slow: hedge (with none left, just keep waiting)
             continue
         for t in done:
-            running.discard(t)
+            m = running.pop(t)
             if t.exception() is None:
+                if m in MODELS and MODELS[0] != m:  # it beat a slow or failing model: ask it first from now on
+                    MODELS.remove(m)
+                    MODELS.insert(0, m)
+                    log.warning("gemini: %s is asked first from now on", m)
                 return t.result()  # the threads of slower calls finish on their own
             errors.append(str(t.exception()))
             log.warning("gemini failed: %s", errors[-1])

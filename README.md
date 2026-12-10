@@ -59,7 +59,8 @@ The reply carries `facts`: every built-in or feature that an enabled rule reads,
 - The system prompt holds the rule language, the desk's speaking conventions (Rule Language §1.7), the whole
   keyword table and worked examples.
 - Texts are sent in small chunks in parallel. If a model errors (429/5xx), the next model in `GEMINI_MODELS`
-  is asked; if it is slow (`GEMINI_HEDGE_AFTER` s), the next one is asked too and the first answer wins.
+  is asked; if it is slow (`GEMINI_HEDGE_AFTER`, default 3 s), the next one is asked too and the first answer wins.
+  A model that wins over a slow or failing one is asked first from then on.
 - A deterministic validator checks every compiled rule: grammar, operators, decisions, reasons, keyword
   names, every value appears in the text (or is a published enum), every number of the text is used.
   A rule that fails is sent back once with its problems. A rule that never compiles never matches.

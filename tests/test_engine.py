@@ -236,6 +236,9 @@ async def test_compiler():  # validator, fallback/hedge and cache, with a fake G
     got = await compiler.compile_rules(night0 + night0[:1])
     assert all(got[t] == KNOWN[t] for t in night0), got
     assert calls.count("ok") == len(night0), calls  # 429 -> next model; slow -> hedged on the next one
+    assert compiler.MODELS[0] == "ok", compiler.MODELS  # the model that won is asked first from now on
+    calls.clear()
+    assert (await compiler.compile_rules(["hold big"]))["hold big"] and set(calls) == {"ok"}, calls
     calls.clear()
     assert (await compiler.compile_rules(night0[:1]))[night0[0]] == KNOWN[night0[0]] and not calls  # cached
 
